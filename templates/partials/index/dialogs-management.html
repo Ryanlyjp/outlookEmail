@@ -43,7 +43,7 @@
                                     <input type="radio" name="refreshStrategy" value="days" checked onchange="toggleRefreshStrategy()">
                                     <span class="settings-choice-card__content">
                                         <span class="settings-choice-card__title">按天数</span>
-                                        <span class="settings-choice-card__meta">适合稳定周期测活，例如每 30 天自动测试一次。</span>
+                                        <span class="settings-choice-card__meta">按每个账号的最近活动分别计时，例如每 30 天自动保活一次。</span>
                                     </span>
                                 </label>
                                 <label class="settings-choice-card">
@@ -63,7 +63,7 @@
                                     <input type="number" class="form-input" id="refreshIntervalDays" min="1" max="90" value="30" placeholder="30">
                                     <span>天</span>
                                 </div>
-                                <div class="form-hint">建议设置为 30 天，防止 Token 因 90 天未使用而过期。</div>
+                                <div class="form-hint">建议 30 天；成功换取 Token 或重新导入后重新计时，到期轻量查信并保存新 RT，授权失效后暂停自动查询。</div>
                             </div>
                         </div>
 

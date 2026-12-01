@@ -865,49 +865,13 @@ def ensure_scheduler_started():
 
 
 def scheduled_refresh_task():
-    """定时刷新任务（由调度器调用）"""
-    from datetime import datetime, timedelta
-
+    """Check each account's own keepalive deadline."""
     try:
         with app.app_context():
             enable_scheduled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
-
             if not enable_scheduled:
-                print(f"[定时任务] 定时刷新已禁用，跳过执行")
                 return
-
-            use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
-
-            if use_cron:
-                print(f"[定时任务] 使用 Cron 调度，直接执行刷新...")
-                trigger_refresh_internal()
-                print(f"[定时任务] Token 刷新完成")
-                return
-
-            refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
-
-        conn = connect_database()
-        cursor = conn.execute('''
-            SELECT MAX(created_at) as last_refresh
-            FROM account_refresh_logs
-            WHERE refresh_type = 'scheduled'
-        ''')
-        row = cursor.fetchone()
-        conn.close()
-
-        last_refresh = row['last_refresh'] if row and row['last_refresh'] else None
-
-        if last_refresh:
-            last_refresh_time = datetime.fromisoformat(last_refresh)
-            next_refresh_time = last_refresh_time + timedelta(days=refresh_interval_days)
-            if datetime.now() < next_refresh_time:
-                print(f"[定时任务] 距离上次刷新未满 {refresh_interval_days} 天，跳过本次刷新")
-                return
-
-        print(f"[定时任务] 开始执行 Token 刷新...")
         trigger_refresh_internal()
-        print(f"[定时任务] Token 刷新完成")
-
     except Exception as e:
         print(f"[定时任务] 执行失败：{str(e)}")
 
@@ -915,87 +879,73 @@ def scheduled_refresh_task():
 ensure_scheduler_started()
 
 
-def trigger_refresh_internal():
-    """内部触发刷新（不通过 HTTP）"""
-    conn = connect_database()
+def load_keepalive_target_accounts(conn, force: bool = False):
+    interval_days = int(get_setting('refresh_interval_days', '30'))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=interval_days)
+    accounts = []
+    for account in load_refresh_target_accounts(conn):
+        baseline = datetime.fromisoformat(account['last_refresh_at'] or account['created_at'])
+        if baseline.tzinfo is None:
+            baseline = baseline.replace(tzinfo=timezone.utc)
+        if force or baseline <= cutoff:
+            accounts.append(account)
+    return accounts
 
-    try:
-        # 获取刷新间隔配置
-        cursor_settings = conn.execute("SELECT value FROM settings WHERE key = 'refresh_delay_seconds'")
-        delay_row = cursor_settings.fetchone()
-        delay_seconds = int(delay_row['value']) if delay_row else 5
 
-        # 清理超过半年的刷新记录
-        conn.execute("DELETE FROM account_refresh_logs WHERE created_at < datetime('now', '-6 months')")
+def run_account_keepalive(conn, account) -> Dict[str, Any]:
+    """Read at most one inbox message; log the result without forwarding anything."""
+    account = dict(account)
+    current = conn.execute('SELECT refresh_token, health_status FROM accounts WHERE id = ?',
+                           (account['id'],)).fetchone()
+    if not current or current['health_status'] == 'token_invalid' or current['refresh_token'] != account['refresh_token']:
+        return {'success': False, 'skipped': True, 'error': '账号授权状态已更新，跳过旧任务'}
+    with app.app_context():
+        try:
+            account['refresh_token'] = decrypt_data(account['refresh_token'])
+            result = fetch_account_folder_emails(account, 'inbox', 0, 1,
+                                                get_account_proxy_url(account),
+                                                get_account_proxy_failover_urls(account))
+        except Exception as exc:
+            result = {'success': False, 'error': sanitize_error_details(str(exc))}
+        success = bool(result.get('success'))
+        error = None if success else stringify_forward_error(result.get('details') or result.get('error'))
+        if is_account_token_invalid_result(account, result):
+            current = conn.execute('SELECT client_id, refresh_token FROM accounts WHERE id = ?',
+                                   (account['id'],)).fetchone()
+            if not current or current['client_id'] != account['client_id'] or (
+                decrypt_data(current['refresh_token'] or '') != account['refresh_token']
+            ):
+                return {'success': False, 'skipped': True, 'error': '授权信息已更新，忽略旧请求结果'}
+            mark_account_token_invalid(conn, account['id'], result.get('details'))
+            update_account_status_by_refresh_result(conn, account['id'], False)
+        elif success:
+            update_account_status_by_refresh_result(conn, account['id'], True)
+        conn.execute(
+            '''INSERT INTO account_refresh_logs
+               (account_id, account_email, refresh_type, status, error_message)
+               VALUES (?, ?, 'scheduled', ?, ?)''',
+            (account['id'], account['email'], 'success' if success else 'failed', error),
+        )
         conn.commit()
+        return {'success': success, 'error': error or ''}
 
-        accounts = load_refresh_target_accounts(conn)
 
-        total = len(accounts)
-        success_count = 0
-        failed_count = 0
-
-        for index, account in enumerate(accounts, 1):
-            account_id = account['id']
-            account_email = account['email']
-            client_id = account['client_id']
-            encrypted_refresh_token = account['refresh_token']
-
-            try:
-                refresh_token = decrypt_data(encrypted_refresh_token) if encrypted_refresh_token else encrypted_refresh_token
-            except Exception as e:
-                failed_count += 1
-                error_msg = f"解密 token 失败: {str(e)}"
-                conn.execute('''
-                    INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message)
-                    VALUES (?, ?, ?, ?, ?)
-                ''', (account_id, account_email, 'scheduled', 'failed', error_msg))
-                update_account_status_by_refresh_result(conn, account_id, False)
-                conn.commit()
-                continue
-
-            # 获取分组代理设置
-            proxy_url = ''
-            group_id = account['group_id']
-            group_row = None
-            if group_id:
-                group_cursor = conn.execute(
-                    'SELECT proxy_url, fallback_proxy_url_1, fallback_proxy_url_2 FROM groups WHERE id = ?',
-                    (group_id,)
-                )
-                group_row = group_cursor.fetchone()
-                if group_row:
-                    proxy_url = group_row['proxy_url'] or ''
-            fallback_proxy_urls = get_group_proxy_failover_urls(dict(group_row) if group_row else None)
-
-            probe_result = probe_account_permissions(
-                account_email, client_id, refresh_token, proxy_url, fallback_proxy_urls,
-                account['mail_protocol'], account['oauth_authority']
-            )
-            success = bool(probe_result.get('success'))
-            error_msg = probe_result.get('error', '') if not success else None
-
-            conn.execute('''
-                INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message)
-                VALUES (?, ?, ?, ?, ?)
-            ''', (account_id, account_email, 'scheduled', 'success' if success else 'failed', error_msg))
-            update_account_status_by_refresh_result(conn, account_id, success)
-            save_account_permission_probe(conn, account_id, probe_result)
-
-            if success:
-                success_count += 1
-            else:
-                failed_count += 1
-
-            conn.commit()
-
-            if index < total and delay_seconds > 0:
-                time.sleep(delay_seconds)
-
-        print(f"[定时任务] 刷新结果：总计 {total}，成功 {success_count}，失败 {failed_count}")
-
-    finally:
-        conn.close()
+def trigger_refresh_internal():
+    with app.app_context():
+        conn = connect_database(autocommit=True)
+        try:
+            delay_seconds = int(get_setting('refresh_delay_seconds', '5'))
+            conn.execute("DELETE FROM account_refresh_logs WHERE created_at < datetime('now', '-6 months')")
+            accounts = load_keepalive_target_accounts(conn)
+            success_count = 0
+            for index, account in enumerate(accounts, 1):
+                result = run_account_keepalive(conn, account)
+                success_count += int(result['success'])
+                if index < len(accounts) and delay_seconds > 0:
+                    time.sleep(delay_seconds)
+            print(f"[定时保活] 到期账号 {len(accounts)}，成功 {success_count}，失败 {len(accounts) - success_count}")
+        finally:
+            conn.close()
 
 
 # ==================== 错误处理 ====================

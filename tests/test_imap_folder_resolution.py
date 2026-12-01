@@ -752,8 +752,8 @@ class AccountPoolImportTests(unittest.TestCase):
             self.assertTrue(existing_after['forward_enabled'])
             self.assertEqual(existing_after['mail_protocol'], 'graph')
             self.assertEqual(existing_after['oauth_authority'], 'consumers')
-            self.assertEqual(existing_after['health_status'], 'token_invalid')
-            self.assertEqual(existing_after['status'], 'inactive')
+            self.assertEqual(existing_after['health_status'], '')
+            self.assertEqual(existing_after['status'], 'active')
             self.assertEqual(
                 [tag['name'] for tag in web_outlook_app.get_account_tags(existing_after['id'])],
                 ['保留标签'],

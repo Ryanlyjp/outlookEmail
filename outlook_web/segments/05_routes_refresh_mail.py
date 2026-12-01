@@ -56,9 +56,11 @@ def load_refresh_target_accounts(db_conn):
     cursor = db_conn.execute(
         '''
         SELECT a.id, a.email, a.client_id, a.refresh_token, a.group_id,
-               a.mail_protocol, a.oauth_authority
+               a.mail_protocol, a.oauth_authority, a.account_type, a.health_status,
+               a.last_refresh_at, a.created_at
         FROM accounts a
         WHERE COALESCE(a.account_type, 'outlook') = 'outlook'
+          AND COALESCE(a.health_status, '') <> 'token_invalid'
           AND (
                 a.status = 'active'
                 OR (
@@ -200,7 +202,8 @@ def probe_account_permissions(email_addr: str, client_id: str, refresh_token: st
         health_status = 'graph_only'
     elif imap_ok:
         health_status = 'imap_only'
-    elif not graph_token.get('success') and not imap_token.get('success'):
+    elif (is_expired_token_error(graph_token.get('error'))
+          and is_expired_token_error(imap_token.get('error'))):
         health_status = 'token_invalid'
     else:
         health_status = 'unavailable'
@@ -708,142 +711,45 @@ def api_refresh_failed_accounts():
 @app.route('/api/accounts/trigger-scheduled-refresh', methods=['GET'])
 @login_required
 def api_trigger_scheduled_refresh():
-    """手动触发定时刷新（支持强制刷新）"""
-    import json
-    from datetime import datetime, timedelta
-
+    """Manually run the same per-account keepalive used by the scheduler."""
     force = request.args.get('force', 'false').lower() == 'true'
+    accounts = load_keepalive_target_accounts(get_db(), force)
+    delay_seconds = int(get_setting('refresh_delay_seconds', '5'))
+    if not accounts:
+        return jsonify({'success': False, 'message': '暂无到期且授权有效的保活账号'})
 
-    # 获取配置
-    refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
-
-    # 检查上次刷新时间
-    db = get_db()
-    cursor = db.execute('''
-        SELECT MAX(created_at) as last_refresh
-        FROM account_refresh_logs
-        WHERE refresh_type = 'scheduled'
-    ''')
-    row = cursor.fetchone()
-    last_refresh = row['last_refresh'] if row and row['last_refresh'] else None
-
-    # 判断是否需要刷新（force=true 时跳过检查）
-    if not force and last_refresh:
-        last_refresh_time = datetime.fromisoformat(last_refresh)
-        next_refresh_time = last_refresh_time + timedelta(days=refresh_interval_days)
-        if datetime.now() < next_refresh_time:
-            return jsonify({
-                'success': False,
-                'message': f'距离上次刷新未满 {refresh_interval_days} 天，下次刷新时间：{next_refresh_time.strftime("%Y-%m-%d %H:%M:%S")}',
-                'last_refresh': last_refresh,
-                'next_refresh': next_refresh_time.isoformat()
-            })
-
-    # 执行刷新（使用流式响应）
     def generate():
-        conn = connect_database()
-
+        conn = connect_database(autocommit=True)
         try:
-            # 获取刷新间隔配置
-            cursor_settings = conn.execute("SELECT value FROM settings WHERE key = 'refresh_delay_seconds'")
-            delay_row = cursor_settings.fetchone()
-            delay_seconds = int(delay_row['value']) if delay_row else 5
-
-            # 清理超过半年的刷新记录
-            try:
-                conn.execute("DELETE FROM account_refresh_logs WHERE created_at < datetime('now', '-6 months')")
-                conn.commit()
-            except Exception as e:
-                print(f"清理旧记录失败: {str(e)}")
-
-            accounts = load_refresh_target_accounts(conn)
-
-            total = len(accounts)
             success_count = 0
-            failed_count = 0
             failed_list = []
-
+            total = len(accounts)
             yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': delay_seconds, 'refresh_type': 'scheduled'})}\n\n"
-
             for index, account in enumerate(accounts, 1):
-                account_id = account['id']
-                account_email = account['email']
-                client_id = account['client_id']
-                encrypted_refresh_token = account['refresh_token']
-
-                # 解密 refresh_token
-                try:
-                    refresh_token = decrypt_data(encrypted_refresh_token) if encrypted_refresh_token else encrypted_refresh_token
-                except Exception as e:
-                    # 解密失败，记录错误
-                    failed_count += 1
-                    error_msg = f"解密 token 失败: {str(e)}"
-                    failed_list.append({
-                        'id': account_id,
-                        'email': account_email,
-                        'error': error_msg
-                    })
-                    try:
-                        conn.execute('''
-                            INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message)
-                            VALUES (?, ?, ?, ?, ?)
-                        ''', (account_id, account_email, 'scheduled', 'failed', error_msg))
-                        update_account_status_by_refresh_result(conn, account_id, False)
-                        conn.commit()
-                    except Exception:
-                        pass
-                    continue
-
-                yield f"data: {json.dumps({'type': 'progress', 'current': index, 'total': total, 'email': account_email, 'success_count': success_count, 'failed_count': failed_count})}\n\n"
-
-                # 获取分组代理设置
-                proxy_url = ''
-                group_id = account['group_id']
-                if group_id:
-                    group_cursor = conn.execute(
-                        'SELECT proxy_url, fallback_proxy_url_1, fallback_proxy_url_2 FROM groups WHERE id = ?',
-                        (group_id,)
-                    )
-                    group_row = group_cursor.fetchone()
-                    if group_row:
-                        proxy_url = group_row['proxy_url'] or ''
-                fallback_proxy_urls = get_group_proxy_failover_urls(dict(group_row) if group_row else None)
-
-                probe_result = probe_account_permissions(
-                    account_email, client_id, refresh_token, proxy_url, fallback_proxy_urls,
-                    account['mail_protocol'], account['oauth_authority']
-                )
-                success = bool(probe_result.get('success'))
-                error_msg = probe_result.get('error', '') if not success else None
-
-                try:
-                    conn.execute('''
-                        INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message)
-                        VALUES (?, ?, ?, ?, ?)
-                    ''', (account_id, account_email, 'scheduled', 'success' if success else 'failed', error_msg))
-                    update_account_status_by_refresh_result(conn, account_id, success)
-                    save_account_permission_probe(conn, account_id, probe_result)
-
-                    conn.commit()
-                except Exception as e:
-                    print(f"记录刷新结果失败: {str(e)}")
-
-                if success:
+                if force:
+                    with app.app_context():
+                        result = refresh_outlook_account_token(account, 'manual')
+                else:
+                    result = run_account_keepalive(conn, account)
+                if result['success']:
                     success_count += 1
                 else:
-                    failed_count += 1
-                    failed_list.append({
-                        'id': account_id,
-                        'email': account_email,
-                        'error': error_msg
-                    })
-
+                    failed_list.append({'id': account['id'], 'email': account['email'],
+                                        'error': result.get('error_message') or result.get('error', '')})
+                progress = {
+                    'type': 'progress', 'current': index, 'total': total,
+                    'email': account['email'], 'success_count': success_count,
+                    'failed_count': len(failed_list),
+                }
+                yield f"data: {json.dumps(progress)}\n\n"
                 if index < total and delay_seconds > 0:
                     yield f"data: {json.dumps({'type': 'delay', 'seconds': delay_seconds})}\n\n"
                     time.sleep(delay_seconds)
-
-            yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list})}\n\n"
-
+            complete = {
+                'type': 'complete', 'total': total, 'success_count': success_count,
+                'failed_count': len(failed_list), 'failed_list': failed_list,
+            }
+            yield f"data: {json.dumps(complete)}\n\n"
         finally:
             conn.close()
 

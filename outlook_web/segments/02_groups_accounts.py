@@ -678,6 +678,9 @@ def import_outlook_accounts_to_pool(import_text: str) -> Dict[str, Any]:
                     SET password = ?, client_id = ?, refresh_token = ?,
                         account_type = 'outlook', provider = 'outlook',
                         imap_host = ?, imap_port = ?, imap_password = '',
+                        status = 'active', health_status = '', health_detail = '',
+                        graph_status = '', imap_status = '', permission_scopes = '',
+                        last_protocol_test_at = NULL, last_refresh_at = CURRENT_TIMESTAMP,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     ''',
@@ -746,7 +749,7 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
         oauth_authority = normalize_oauth_authority(oauth_authority)
 
         current_account = db.execute(
-            'SELECT forward_enabled, forward_last_checked_at FROM accounts WHERE id = ?',
+            'SELECT forward_enabled, forward_last_checked_at, client_id, refresh_token FROM accounts WHERE id = ?',
             (account_id,)
         ).fetchone()
         should_init_forward_cursor = bool(
@@ -780,6 +783,17 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 account_type, provider, imap_host, imap_port, encrypted_imap_password, 1 if forward_enabled else 0,
                 mail_protocol, oauth_authority, account_id
             ))
+        if account_type == 'outlook' and refresh_token and current_account and (
+            client_id != current_account['client_id']
+            or refresh_token != decrypt_data(current_account['refresh_token'] or '')
+        ):
+            db.execute(
+                '''UPDATE accounts SET status = 'active', health_status = '', health_detail = '',
+                       graph_status = '', imap_status = '', permission_scopes = '',
+                       last_protocol_test_at = NULL, last_refresh_at = CURRENT_TIMESTAMP
+                   WHERE id = ?''',
+                (account_id,),
+            )
         db.commit()
         return True
     except Exception:

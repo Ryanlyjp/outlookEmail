@@ -187,6 +187,30 @@ def proxy_socket_context(proxy_url: str):
             socks.set_default_proxy()
 
 
+def save_token_exchange(client_id: str, used_refresh_token: str, new_refresh_token: str = '') -> None:
+    """Persist rotated credentials without overwriting a newer import or concurrent refresh."""
+    conn = connect_database(autocommit=True)
+    try:
+        rows = conn.execute(
+            "SELECT id, refresh_token FROM accounts WHERE client_id = ? "
+            "AND COALESCE(account_type, 'outlook') = 'outlook'",
+            (client_id,),
+        ).fetchall()
+        for row in rows:
+            stored_token = row['refresh_token']
+            if not stored_token or decrypt_data(stored_token) != used_refresh_token:
+                continue
+            replacement = encrypt_data(new_refresh_token) if new_refresh_token else stored_token
+            conn.execute(
+                '''UPDATE accounts SET refresh_token = ?, last_refresh_at = CURRENT_TIMESTAMP,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND client_id = ? AND refresh_token = ?''',
+                (replacement, row['id'], client_id, stored_token),
+            )
+    finally:
+        conn.close()
+
+
 def get_access_token_graph_result(client_id: str, refresh_token: str, proxy_url: str = None,
                                   fallback_proxy_urls: Optional[List[str]] = None,
                                   oauth_authority: str = 'common') -> Dict[str, Any]:
@@ -198,7 +222,7 @@ def get_access_token_graph_result(client_id: str, refresh_token: str, proxy_url:
                 "client_id": client_id,
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
-                "scope": "https://graph.microsoft.com/.default"
+                "scope": "https://graph.microsoft.com/.default offline_access"
             },
             timeout=30,
             proxy_url=proxy_url,
@@ -232,6 +256,7 @@ def get_access_token_graph_result(client_id: str, refresh_token: str, proxy_url:
                 )
             }
 
+        save_token_exchange(client_id, refresh_token, payload.get('refresh_token') or '')
         return {
             "success": True,
             "access_token": access_token,
@@ -412,6 +437,7 @@ def get_access_token_imap_result(client_id: str, refresh_token: str, proxy_url: 
                 )
             }
 
+        save_token_exchange(client_id, refresh_token, payload.get('refresh_token') or '')
         return {
             "success": True,
             "access_token": access_token,
